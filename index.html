@@ -22,6 +22,9 @@
   .header p { font-size: 15px; opacity: 0.75; margin-top: 2px; }
   .btn-export { background: rgba(255,255,255,0.2); color: white; border: 1px solid rgba(255,255,255,0.5); border-radius: 10px; padding: 10px 16px; font-weight: 600; font-size: 15px; cursor: pointer; font-family: inherit; }
   .btn-export:hover { background: rgba(255,255,255,0.3); }
+  .header-right { display: flex; flex-direction: column; align-items: center; }
+  .header .last-saved { font-size: 13px; opacity: 0.8; margin-top: 2px; white-space: nowrap; }
+  .header .ls-m { display: none; margin-top: 5px; }
   .btn-add { background: white; color: #1E3A5F; border: none; border-radius: 10px; padding: 10px 16px; font-weight: 700; font-size: 15px; cursor: pointer; font-family: inherit; }
 
   .main { max-width: 640px; margin: 0 auto; padding: 14px 12px 80px; }
@@ -130,7 +133,10 @@
     body { font-size: 18px; }
     .header h1 { font-size: 28px; }
     .header p { font-size: 17px; }
-    .btn-export, .btn-add { font-size: 17px; padding: 12px 18px; }
+    .btn-add { font-size: 17px; padding: 12px 18px; }
+    .btn-export { font-size: 15px; padding: 8px 12px; }
+    .header .ls-d { display: none; }
+    .header .ls-m { display: block; font-size: 12px; }
     .filter-btn { font-size: 17px; padding: 6px 9px; }
     .btn-sm { font-size: 17px; padding: 9px 16px; }
     .card-date { font-size: 22px; }
@@ -170,11 +176,15 @@
     <div>
       <h1>מופעים</h1>
       <p id="show-count"></p>
+      <p id="last-saved-d" class="last-saved ls-d"></p>
     </div>
-    <div style="display:flex;gap:8px">
-      <button class="btn-export" onclick="forceLoadFromGithub()" title="טען מחדש מ-GitHub">🔄</button>
-      <button class="btn-export" onclick="openSettings()" title="הגדרות">⚙️</button>
-      <button class="btn-add" onclick="openAdd()">➕ מופע חדש</button>
+    <div class="header-right">
+      <div style="display:flex;gap:8px;align-items:center">
+        <button class="btn-export" onclick="forceLoadFromGithub()" title="טען מחדש מ-GitHub">🔄</button>
+        <button class="btn-export" onclick="openSettings()" title="הגדרות">⚙️</button>
+        <button class="btn-add" onclick="openAdd()">➕ מופע חדש</button>
+      </div>
+      <div id="last-saved-m" class="last-saved ls-m"></div>
     </div>
   </div>
 </div>
@@ -435,6 +445,39 @@ let fileSha = null;
 let selectedTeam = new Set();  // names currently checked
 let customMembers = [];        // extra names added in this form session
 
+// ── עודכן לאחרונה (זמן השמירה האחרונה ב-GitHub, פורמט ישראלי) ─────────────────
+function fmtDateTimeIL(iso) {
+  const d = new Date(iso);
+  if (isNaN(d)) return '';
+  return new Intl.DateTimeFormat('en-GB', {
+    timeZone: 'Asia/Jerusalem', day: '2-digit', month: '2-digit', year: 'numeric',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  }).format(d).replace(',', '');
+}
+
+function setLastSaved(iso) {
+  if (iso) { try { localStorage.setItem('shows_saved_at', iso); } catch(e) {} }
+  else { try { iso = localStorage.getItem('shows_saved_at'); } catch(e) {} }
+  const t = iso ? fmtDateTimeIL(iso) : '';
+  const html = t ? `עודכן לאחרונה: <span dir="ltr" style="unicode-bidi:isolate">${t}</span>` : '';
+  ['last-saved-d', 'last-saved-m'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.innerHTML = html;
+  });
+  updateHeaderHeight();
+}
+
+async function fetchLastSaved() {
+  try {
+    const r = await fetch(`https://api.github.com/repos/${DATA_REPO}/commits?path=${DATA_FILE}&per_page=1`,
+      { headers: { Authorization: `token ${GITHUB_TOKEN}`, Accept: 'application/vnd.github.v3+json' } });
+    if (!r.ok) return;
+    const c = await r.json();
+    const iso = c[0]?.commit?.committer?.date;
+    if (iso) setLastSaved(iso);
+  } catch(e) {}
+}
+
 // ── GitHub helpers ──────────────────────────────────────────────────────────
 async function loadFromGithub() {
   try {
@@ -480,6 +523,7 @@ async function loadFromGithub() {
         localStorage.setItem('team_order', JSON.stringify(BASE_TEAM));
       }
     }
+    fetchLastSaved();
     return true;
   } catch(e) { return false; }
 }
@@ -525,6 +569,7 @@ async function saveToGithub() {
     const d = await r.json();
     fileSha = d.content?.sha;
     hideSaving();
+    if (r.ok) setLastSaved(d.commit?.committer?.date || new Date().toISOString());
     weeklyBackup(content);
   } catch(e) { hideSaving(); }
   // סנכרון לגוגל שיטס (ברקע)
@@ -755,6 +800,37 @@ function hideSaving() { const el = document.getElementById('save-indicator'); el
 
 // ── Google Calendar ──────────────────────────────────────────────────────────
 let gTokenTimer = null;
+let gTokenExpires = 0;
+let gTokenResolve = null;
+let gTokenPromise = null;
+
+function googleTokenValid() { return !!gAccessToken && Date.now() < gTokenExpires - 60000; }
+
+// חידוש הרשאה שקט (בלי מסך התחברות). חייב לרוץ מתוך לחיצה של המשתמש, אחרת הדפדפן חוסם את החלון
+function requestGoogleToken() {
+  if (gTokenPromise) return gTokenPromise;
+  const p = new Promise(resolve => {
+    gTokenResolve = resolve;
+    if (!tokenClient) initGoogleAuth();
+    if (!tokenClient) { gTokenResolve = null; return resolve(false); }
+    try { tokenClient.requestAccessToken({ prompt: '' }); }
+    catch(e) { gTokenResolve = null; resolve(false); }
+  });
+  gTokenPromise = p;
+  p.then(() => { if (gTokenPromise === p) gTokenPromise = null; });
+  return p;
+}
+
+async function ensureGoogleToken() {
+  if (localStorage.getItem('gcal_connected') !== '1') return false;
+  if (googleTokenValid()) return true;
+  return await requestGoogleToken();
+}
+
+// אם הטוקן פג — מחדשים אותו אוטומטית בלחיצה הראשונה באפליקציה, בלי לחזור להגדרות
+function armGestureReconnect() {
+  document.addEventListener('click', () => { if (!googleTokenValid()) requestGoogleToken(); }, { capture: true, once: true });
+}
 
 function initGoogleAuth() {
   if (!window.google) return;
@@ -764,6 +840,7 @@ function initGoogleAuth() {
     login_hint: 'udiest@gmail.com',
     prompt: '',
     callback: onGoogleToken,
+    error_callback: () => { if (gTokenResolve) { const r = gTokenResolve; gTokenResolve = null; r(false); } },
   });
   // נסה לשחזר token שמור מ-localStorage
   restoreGoogleToken();
@@ -771,12 +848,13 @@ function initGoogleAuth() {
 
 function restoreGoogleToken() {
   const saved = localStorage.getItem('gcal_token');
-  if (!saved) return;
+  if (!saved) { if (localStorage.getItem('gcal_connected') === '1') armGestureReconnect(); return; }
   try {
     const { token, expires } = JSON.parse(saved);
     if (token && expires && Date.now() < expires - 60000) {
       // Token עדיין תקף (יותר מדקה עד פקיעה)
       gAccessToken = token;
+      gTokenExpires = expires;
       updateCalendarStatus();
       // תזמן רענון 5 דקות לפני פקיעה
       const msLeft = expires - Date.now() - 300000;
@@ -787,15 +865,18 @@ function restoreGoogleToken() {
       localStorage.removeItem('gcal_token');
       if (localStorage.getItem('gcal_connected') === '1') {
         silentGoogleRefresh();
+        armGestureReconnect();
       }
     }
   } catch(e) { localStorage.removeItem('gcal_token'); }
 }
 
 function onGoogleToken(resp) {
+  if (gTokenResolve) { const r = gTokenResolve; gTokenResolve = null; r(!!resp.access_token); }
   if (resp.access_token) {
     gAccessToken = resp.access_token;
     const expiresIn = resp.expires_in || 3600;
+    gTokenExpires = Date.now() + expiresIn * 1000;
     // שמור token + זמן פקיעה ב-localStorage
     localStorage.setItem('gcal_token', JSON.stringify({
       token: resp.access_token,
@@ -903,16 +984,46 @@ async function syncCalendarEvent(show) {
   return null;
 }
 
+async function deleteCalendarEvent(show) {
+  if (!gAccessToken || !show.calEventId) return false;
+  try {
+    const r = await fetch(
+      `https://www.googleapis.com/calendar/v3/calendars/primary/events/${show.calEventId}`,
+      { method: 'DELETE', headers: { Authorization: `Bearer ${gAccessToken}` } }
+    );
+    // 404/410 = האירוע כבר לא קיים ביומן — גם זה נחשב הצלחה
+    if (r.ok || r.status === 404 || r.status === 410) {
+      const idx = shows.findIndex(s => s.id === show.id);
+      if (idx >= 0) shows[idx].calEventId = null;
+      await saveToGithub();
+      return true;
+    }
+  } catch(e) {}
+  return false;
+}
+
 async function handleCalClick(id) {
   const show = shows.find(s => s.id === id);
   if (!show) return;
-  if (gAccessToken) {
-    const indicator = document.getElementById('save-indicator');
-    indicator.textContent = '📅 מסנכרן ליומן...';
-    indicator.classList.add('visible');
+  const indicator = document.getElementById('save-indicator');
+  const flash = txt => { indicator.textContent = txt; indicator.classList.add('visible'); setTimeout(() => indicator.classList.remove('visible'), 2500); };
+  if (show.status === 'cancelled' && !show.calEventId) { flash('המופע המבוטל לא קיים ביומן'); return; }
+  const connected = await ensureGoogleToken();
+
+  // מופע מבוטל — מוחקים אותו מהיומן
+  if (show.status === 'cancelled') {
+    if (!connected) { alert('כדי למחוק מהיומן צריך להתחבר ליומן גוגל (⚙️ הגדרות)'); return; }
+    flash('🗑️ מוחק מהיומן...');
+    const ok = await deleteCalendarEvent(show);
+    flash(ok ? '🗑️ נמחק מהיומן' : '❌ המחיקה מהיומן נכשלה');
+    render();
+    return;
+  }
+
+  if (connected) {
+    flash('📅 מסנכרן ליומן...');
     await syncCalendarEvent(show);
-    indicator.textContent = show.calEventId ? '📅 יומן עודכן!' : '📅 נוסף ליומן!';
-    setTimeout(() => indicator.classList.remove('visible'), 2000);
+    flash(show.calEventId ? '📅 יומן עודכן!' : '📅 נוסף ליומן!');
     render();
   } else {
     window.open(buildCalUrl(show), '_blank');
@@ -1051,7 +1162,7 @@ function render() {
       </div>
       <div class="card-actions">
         <button class="icon-btn" onclick="openEdit(${show.id})">✏️</button>
-        <button class="icon-btn" onclick="handleCalClick(${show.id})" title="${show.calEventId?'עדכן אירוע ביומן':'הוסף ליומן'}">${show.calEventId?'📅✅':'📅'}</button>
+        <button class="icon-btn" onclick="handleCalClick(${show.id})" title="${show.status==='cancelled' ? (show.calEventId?'מופע מבוטל — מחק מהיומן':'מופע מבוטל — לא קיים ביומן') : (show.calEventId?'עדכן אירוע ביומן':'הוסף ליומן')}">${show.calEventId?'📅✅':'📅'}</button>
         <button class="icon-btn" onclick="syncFinanceForShow(${show.id})" title="${show.financeSynced?'עודכן בכספים — לחצי לעדכן שוב':'סנכרן הכנסה/הוצאה לכספים'}">${show.financeSynced?'🏁✅':'🏁'}</button>
       </div>
     </div>`;
@@ -1279,10 +1390,8 @@ async function saveForm() {
   render();
   await saveToGithub();
   // עדכון אוטומטי ביומן — רק אם האירוע כבר קיים ביומן
-  if (gAccessToken) {
-    const savedShow = shows.find(s => s.id === savedId);
-    if (savedShow && savedShow.calEventId) { await syncCalendarEvent(savedShow); render(); }
-  }
+  const savedShow = shows.find(s => s.id === savedId);
+  if (savedShow && savedShow.calEventId && await ensureGoogleToken()) { await syncCalendarEvent(savedShow); render(); }
 }
 
 async function deleteShow() {
@@ -1540,6 +1649,7 @@ function exportExcel() {
 
 // ── Init ────────────────────────────────────────────────────────────────────
 async function init() {
+  setLastSaved();
   const loaded = await loadFromGithub();
   if (!loaded) {
     shows = window.INITIAL_SHOWS || [];
